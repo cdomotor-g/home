@@ -128,6 +128,17 @@ nav.tabs a.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:600
 .winhrs{width:90px}
 .proj-inputs{display:flex;gap:18px;flex-wrap:wrap}
 .delta.typical{color:var(--muted)}
+.rain-block{border-left:3px solid var(--s1);padding:1px 0 2px 9px;margin:2px 0 8px}
+.proj-days.proj-rain{font-size:1.35rem;margin:0;flex-wrap:wrap;column-gap:10px;row-gap:0}
+.proj-days.proj-rain .unit{white-space:nowrap}
+.proj-days.proj-rain .proj-date{color:inherit;font-weight:600}
+/* "how it's worked out" fold: settings + what the words mean */
+details.fold{margin-top:10px;border-top:1px solid var(--border);padding-top:8px}
+details.fold summary{cursor:pointer;font-size:.8rem;color:var(--ink2)}
+details.fold .fold-reset{align-self:flex-end}
+dl.words{margin:8px 0 0;font-size:.75rem;color:var(--ink2);display:grid;grid-template-columns:max-content 1fr;gap:4px 10px}
+dl.words dt{font-weight:600;color:var(--ink)} dl.words dd{margin:0}
+@media (max-width:420px){ dl.words{grid-template-columns:1fr} dl.words dd{margin-bottom:4px} }
 /* ---------- charts ---------- */
 .chart-body{position:relative}
 .chart-body svg{display:block;width:100%;height:auto}
@@ -233,6 +244,8 @@ table.data td{padding:4px 10px;text-align:right;font-variant-numeric:tabular-num
 #kiosk .k-daycard .proj-days{font-size:3.6rem}
 #kiosk .k-daycard .proj-days .unit{font-size:1.1rem}
 #kiosk .k-daycard .proj-days .proj-date{font-size:1.4rem}
+#kiosk .k-daycard .proj-days.proj-rain{font-size:2.3rem;margin:0}
+#kiosk .k-daycard .rain-block{border-left-width:5px;padding-left:16px;margin:14px 0 18px}
 #kiosk .k-daycard .delta{font-size:1.15rem;margin-top:10px}
 #kiosk .k-daycard .empty{font-size:1.1rem;text-align:center}
 </style>
@@ -342,6 +355,13 @@ const CTRL_TYPES = [
   {v:'pump',l:'Pump'},{v:'light',l:'Light'},{v:'other',l:'Other'},
 ];
 const CTRL_ICON = {heater:'🔥',cooler:'❄️',fan:'🌀',valve:'🚰',humidifier:'💨',pump:'⛽',light:'💡',other:'⚙️'};
+/* rain → tank water. Fitted from these tanks (Jul–Nov 2026): every rise in both
+   tanks set against Open-Meteo's rain for the house, then the whole stretch
+   replayed day by day — 165 L reach the tanks for each mm of rain once the first
+   1 mm of the day has wet the roof (an effective catchment of ~165 m²). Re-fit
+   any time with tools/rain_calibration.py; both are editable on the card. */
+const RAIN_L_PER_MM = 165;
+const RAIN_LOSS_MM = 1;
 
 function defaultConfig(){
   return {
@@ -355,8 +375,10 @@ function defaultConfig(){
       /* "days till empty" projection for tank (kind:'level') sensors — the window is
          user-configurable from the projection card. diameterM / heightM live
          per-sensor (below): diameter turns level into litres (see tankArea()),
-         height is the full-tank level, giving capacity and % full. */
-      tankProjection: { windowHours: 72, people: 5 },
+         height is the full-tank level, giving capacity and % full.
+         rainLPerMm / rainLossMm turn forecast rain into litres for the tanks
+         (see the rain-outlook layer); defaults fitted from these tanks. */
+      tankProjection: { windowHours: 72, people: 5, rainLPerMm: RAIN_L_PER_MM, rainLossMm: RAIN_LOSS_MM },
     },
     collections: [
       { id:'water', name:'Water tanks', icon:'💧', sensors:[
@@ -445,6 +467,9 @@ let state = {
   data: { bySensor:new Map(), fetchedAt:null, source:null, error:null },
   forecast: { byKey:{}, fetchedAt:null, error:null },
   tankProj: { bySensor:new Map(), fetchedAt:null, error:null },
+  /* rain for the tank outlook: members = forecast runs, each [[t, mm in the hour to t]…];
+     past = hourly rain already fallen (best-guess model), for the rain check chart */
+  rainFc: { members:[], past:[], source:null, fetchedAt:null, error:null },
   loading: false,
 };
 const demoMode = () => config.settings.forceDemo || !config.settings.thingspeak.channelId;
@@ -671,6 +696,78 @@ async function refreshForecast(){
   } catch(e){
     state.forecast = { byKey:{}, fetchedAt: Date.now(), error: e.message || String(e) };
   }
+}
+
+/* ---------- rain-outlook layer: Open-Meteo ----------
+   Rain to come, for the tanks' outlook, from the ECMWF ensemble: 51 runs of the
+   same 15-day forecast, each started from slightly different conditions — how
+   far they spread is how sure the forecast is, which gives the "likely" range.
+   If the ensemble can't be reached, the single best-guess forecast stands in
+   (no range). That best-guess fetch comes from Open-Meteo's forecast archive,
+   which also holds the past 92 days of rain — the same series the litres-per-mm
+   was fitted against — for the chart that checks rain against what the tanks
+   actually collected. */
+const RAIN_FC_DAYS = 15;
+async function refreshRainOutlook(){
+  const empty = { members:[], past:[], source:null, fetchedAt:Date.now(), error:null };
+  if (!tankLevelSensors().length){ state.rainFc = empty; return; }
+  if (demoMode()){ state.rainFc = demoRainOutlook(); return; }
+  const { lat, lon } = config.settings.location;
+  if (lat==null || lon==null){ state.rainFc = Object.assign(empty, {error:'no-location'}); return; }
+  const q = `latitude=${lat}&longitude=${lon}&hourly=precipitation&timeformat=unixtime&timezone=auto`;
+  const hourly = (json, key) => {
+    const times = (json.hourly && json.hourly.time || []).map(s => s*1000), arr = json.hourly[key] || [];
+    return times.map((t,i)=>[t, arr[i]]).filter(p => p[1]!=null);
+  };
+  const now = Date.now(), errs = [];
+  const ymd = t => { const d=new Date(t), p2=n=>String(n).padStart(2,'0');
+    return `${d.getFullYear()}-${p2(d.getMonth()+1)}-${p2(d.getDate())}`; };
+  let past = [], best = [], members = [], source = 'ensemble';
+  try {
+    const res = await fetch(`https://historical-forecast-api.open-meteo.com/v1/forecast?${q}`
+      + `&start_date=${ymd(now-92*864e5)}&end_date=${ymd(now+(RAIN_FC_DAYS-1)*864e5)}`);
+    if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
+    const all = hourly(await res.json(), 'precipitation');
+    past = all.filter(p => p[0] <= now);
+    best = all.filter(p => p[0] > now - 36e5);
+  } catch(e){ errs.push(e.message || String(e)); }
+  try {
+    const res = await fetch(`https://ensemble-api.open-meteo.com/v1/ensemble?${q}&models=ecmwf_ifs025&forecast_days=${RAIN_FC_DAYS}`);
+    if (!res.ok) throw new Error(`Open-Meteo ensemble HTTP ${res.status}`);
+    const json = await res.json();
+    /* the control run is "precipitation", the others "precipitation_member01…50" */
+    members = Object.keys(json.hourly || {}).filter(k => /^precipitation(_member\d+)?$/.test(k))
+      .map(k => hourly(json, k)).filter(m => m.length);
+    if (!members.length) throw new Error('ensemble returned no rain');
+  } catch(e){
+    if (best.length){ members = [best]; source = 'forecast'; }
+    else errs.push(e.message || String(e));
+  }
+  state.rainFc = { members, past, source, fetchedAt: Date.now(),
+    error: members.length ? null : (errs.join(' · ') || 'no rain forecast') };
+}
+/* demo rain: the past is the demo gauge (the same storms the demo tanks fill
+   from), scaled so the demo tanks' fixed response (~44 L per mm) reads true
+   against the default litres-per-mm; the future is 51 made-up runs that mostly
+   agree on a storm in 3–4 days and disagree on the rest */
+function demoRainOutlook(){
+  const rows = genDemoRows(92, 0), scale = 44/RAIN_L_PER_MM, past = [];
+  for (let i=0; i<rows.length; i+=4){
+    let mm = 0; for (let j=i; j<Math.min(i+4, rows.length); j++) mm += rows[j].f[2];
+    past.push([rows[Math.min(i+3, rows.length-1)].t, +(mm*scale + (mm>0 ? 0.25 : 0)).toFixed(1)]);
+  }
+  const h0 = Math.ceil(Date.now()/36e5)*36e5, members = [];
+  for (let m=0; m<51; m++){
+    const pts = [];
+    for (let h=0; h<RAIN_FC_DAYS*24; h++){
+      const t = h0 + h*36e5, day = Math.floor(h/24), hr = new Date(t).getHours();
+      const storm = (day===3 || day===4) ? n01(m*13+day) > 0.2 : n01(m*31+day*7) > 0.82;
+      const mm = storm && hr>=13 && hr<19 ? n01(m*97+h)*(day===3 ? 4.2 : 2.4) : 0;
+      pts.push([t, +mm.toFixed(1)]);
+    }
+    members.push(pts);
+  }
+  return { members, past, source:'demo', fetchedAt: Date.now(), error:null };
 }
 
 /* ---------- image layer: time-lapse stills per collection ----------
@@ -963,6 +1060,91 @@ function tankDailyFlow(coll, bySensor, t0, t1, dir){
   return cats;
 }
 
+/* ---------- rain outlook math ----------
+   What the rain forecast does to "days till empty". Each forecast run is cut
+   into 24 h blocks from the latest tank reading, and the tanks are played
+   forward one block at a time: usage comes out at the projection card's
+   rate, and rain goes in at litres-per-mm × (the block's rain − the first mm
+   lost to wetting the roof). The tanks are treated as one pool that holds the
+   sum of their full heights — whatever won't fit overflows and is lost. Rain
+   only counts while there is water left ("within those days"): a run that
+   empties the tanks stops there. Past the forecast, no rain is assumed.
+   Extra days = (water the tanks keep from the rain) ÷ usage per day. */
+function rainParams(){
+  const tp = config.settings.tankProjection || {};
+  return { lpm: clamp(+nz(tp.rainLPerMm, RAIN_L_PER_MM) || 0, 0, 1e5),
+           loss: clamp(+nz(tp.rainLossMm, RAIN_LOSS_MM) || 0, 0, 100) };
+}
+/* one run's rain in whole 24 h blocks after t0 (a partial last block is dropped);
+   each hourly value is the rain in the hour ending at its timestamp */
+function rainBlocks(run, t0){
+  if (!run.length) return [];
+  const n = Math.floor((run[run.length-1][0] - t0) / 864e5);
+  const out = new Array(Math.max(0, n)).fill(0);
+  for (const [t,mm] of run){
+    const i = Math.floor((t - t0 - 1) / 864e5);
+    if (t > t0 && i < n) out[i] += mm;
+  }
+  return out;
+}
+function quantile(sorted, q){
+  if (!sorted.length) return null;
+  const pos = (sorted.length-1)*q, lo = Math.floor(pos), hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi]-sorted[lo])*(pos-lo);
+}
+const spread = vals => { const s = vals.filter(v=>v!=null && isFinite(v)).sort((a,b)=>a-b);
+  return { lo:quantile(s,0.1), mid:quantile(s,0.5), hi:quantile(s,0.9) }; };
+/* null when the outlook can't be worked out — reason says why */
+function tankRainOutlook(coll, proj){
+  const levels = coll.sensors.filter(s=>s.kind==='level');
+  if (!levels.some(s=>s.diameterM>0)) return { reason:'no-diameters' };
+  const fc = state.rainFc;
+  if (!fc.fetchedAt) return { reason:'loading' };
+  if (!fc.members.length) return { reason: fc.error || 'no-forecast' };
+  const { lpm, loss } = rainParams();
+  if (!(lpm > 0)) return { reason:'off' };
+  const V0 = proj.current*1000, U = proj.ratePerDay*1000, t0 = proj.updatedAt;
+  const caps = levels.map(tankCapacityL);
+  const cap = caps.every(c=>c!=null) ? caps.reduce((a,b)=>a+b,0) : Infinity;
+  const runs = fc.members.map(run=>{
+    const R = rainBlocks(run, t0);
+    let V = V0, kept = 0, collected = 0, fullDay = null, emptyAt = null;
+    const path = [V0];
+    for (let i=0; i<R.length; i++){
+      const gain = lpm*Math.max(0, R[i]-loss);
+      const keep = Math.min(gain, Math.max(0, cap-(V-U)));   /* what fits once the day's use is out */
+      collected += gain;
+      if (V-U+keep <= 0){ emptyAt = i + V/Math.max(1e-9, U-keep); path.push(0); break; }
+      V = V-U+keep; kept += keep; path.push(V);
+      if (fullDay==null && gain-keep > 1) fullDay = i;
+    }
+    const days = emptyAt!=null ? emptyAt : (U>0 ? R.length + V/U : Infinity);
+    return { R, rain:R.reduce((a,b)=>a+b,0), collected, kept, days, fullDay, path, horizon:R.length };
+  });
+  const horizon = Math.min(...runs.map(r=>r.horizon));
+  if (!(horizon > 0)) return { reason:'no-forecast' };
+  const noRain = U>0 ? V0/U : Infinity;
+  const fills = runs.filter(r=>r.fullDay!=null);
+  /* per-day spread of the water left, for the outlook chart */
+  const days = [];
+  for (let i=0; i<=horizon; i++){
+    const v = spread(runs.map(r => i<r.path.length ? r.path[i] : 0));
+    days.push({ t:t0+i*864e5, noRain:Math.max(0, V0-U*i), ...v,
+      rain: i ? spread(runs.map(r=>r.R[i-1])).mid : null });
+  }
+  return {
+    runs:runs.length, source:fc.source, horizon, cap, V0, U, t0, noRain, days,
+    rain: spread(runs.map(r=>r.rain)),
+    collected: spread(runs.map(r=>r.collected)),
+    kept: spread(runs.map(r=>r.kept)),
+    extra: isFinite(noRain) ? spread(runs.map(r=>r.days-noRain)) : null,
+    total: isFinite(noRain) ? spread(runs.map(r=>r.days)) : null,
+    /* "fills the tanks" once at least half the runs overflow; the median fill day */
+    fillShare: fills.length/runs.length,
+    fullBy: fills.length*2 >= runs.length ? t0 + (spread(fills.map(r=>r.fullDay)).mid+1)*864e5 : null,
+  };
+}
+
 /* ---------- tooltip singleton ---------- */
 const tip = document.getElementById('tip');
 function showTip(cx, cy, node){
@@ -1071,9 +1253,12 @@ addEventListener('resize', repaintCharts);
 
 /* ---------- line chart ---------- */
 function drawLineChart(body, o){
-  /* o: {series:[{name,color,points,dash,wash,lpm?,fullAt?}], unit, dec, height?, now?, includeZero?, yMin?, yMax?}
+  /* o: {series:[{name,color,points,dash,wash,lpm?,fullAt?}], unit, dec, height?, now?, includeZero?, yMin?, yMax?,
+         band?:{name,color,lo:[[t,v]…],hi:[[t,v]…]}, ref?:{v,label}, tipExtra?:t=>[{name,val}]}
      lpm (tank litres per metre of level) adds a volume readout beside the level;
-     fullAt (the tank's height) draws a "full" reference line */
+     fullAt (the tank's height) draws a "full" reference line; band shades a
+     range (e.g. the likely spread of a forecast) under the lines; ref is a
+     labelled dashed level kept on the chart; tipExtra adds tooltip rows */
   const live = o.series.filter(s => s.points && s.points.length);
   if (!live.length){ body.append(el('div',{class:'empty'},'No data yet — sensor not reporting for this range.')); return; }
   const W = Math.max(300, body.clientWidth||640), H = o.height||235;
@@ -1083,6 +1268,8 @@ function drawLineChart(body, o){
     if (t<t0)t0=t; if (t>t1)t1=t; if (v<v0)v0=v; if (v>v1)v1=v;
   }
   if (o.now!=null) t1=Math.max(t1,o.now);
+  if (o.band) for (const [,v] of o.band.lo.concat(o.band.hi)){ if (v<v0)v0=v; if (v>v1)v1=v; }
+  if (o.ref){ v0=Math.min(v0,o.ref.v); v1=Math.max(v1,o.ref.v); }
   if (o.includeZero) v0=Math.min(0,v0);
   /* configured axis limits pin that end exactly (no padding); data beyond is clipped */
   const fLo=o.yMin!=null, fHi=o.yMax!=null;
@@ -1128,6 +1315,17 @@ function drawLineChart(body, o){
   root.append(svgEl('clipPath',{id:clipId},svgEl('rect',{x:m.l,y:m.t-6,width:pw+6,height:ph+6})));
   const plot=svgEl('g',{'clip-path':`url(#${clipId})`});
   root.append(plot);
+  if (o.band && o.band.lo.length>1){
+    const up=o.band.hi.map((p,i)=>(i?'L':'M')+X(p[0]).toFixed(1)+' '+Y(p[1]).toFixed(1)).join('');
+    const down=o.band.lo.slice().reverse().map(p=>'L'+X(p[0]).toFixed(1)+' '+Y(p[1]).toFixed(1)).join('');
+    plot.append(svgEl('path',{d:up+down+'Z',fill:o.band.color,'fill-opacity':.16,stroke:'none'}));
+  }
+  if (o.ref && o.ref.v>=yT.lo && o.ref.v<=yT.hi){
+    const ry=Y(o.ref.v);
+    root.append(svgEl('line',{x1:m.l,y1:ry,x2:m.l+pw,y2:ry,stroke:mutedC,'stroke-width':1,'stroke-dasharray':'4 4'}));
+    root.append(svgEl('text',{x:m.l+5,y:ry-4,'font-size':10,fill:mutedC,stroke:surface,'stroke-width':3,
+      'paint-order':'stroke',style:'font-variant-numeric:tabular-nums'}, o.ref.label));
+  }
   for (const s of live){
     const d = s.points.map((p,i)=>(i?'L':'M')+X(p[0]).toFixed(1)+' '+Y(p[1]).toFixed(1)).join('');
     if (s.wash && live.length===1){
@@ -1170,6 +1368,12 @@ function drawLineChart(body, o){
       if (v!=null && s.lpm!=null) val += ` · ${fmtVal(v*s.lpm,0)} L`+(s.fullAt?` · ${fmtVal(v/s.fullAt*100,0)}%`:'');
       return { color:s.color, dash:s.dash, name:s.name, val };
     });
+    if (o.band){
+      const lo=valueAt(o.band.lo, t, tols[0]), hi=valueAt(o.band.hi, t, tols[0]);
+      if (lo!=null && hi!=null) rows.push({ color:'transparent', name:o.band.name,
+        val:`${fmtVal(lo,o.dec)}–${fmtVal(hi,o.dec)}${o.unit?' '+o.unit:''}` });
+    }
+    if (o.tipExtra) rows.push(...o.tipExtra(t).map(r=>Object.assign({color:'transparent'}, r)));
     showTip(cx, cy, tipNode(fmtFull(t), rows));
   }
   const ov=svgEl('rect',{x:m.l,y:m.t,width:pw,height:ph,fill:'transparent',tabindex:0,
@@ -1190,7 +1394,8 @@ function drawLineChart(body, o){
 
 /* ---------- bar chart (rain) ---------- */
 function drawBarChart(body, o){
-  /* o: {cats:[{t,label}], series:[{name,color,values}], unit, dec, height?, todayIdx?, tightY?, yMax?, ref?:{v,label}, mirror?}
+  /* o: {cats:[{t,label,tip?}], series:[{name,color,values}], unit, dec, height?, todayIdx?, tightY?, yMax?, ref?:{v,label}, mirror?}
+     (a category's tip, when set, heads its tooltip in place of the axis label)
      ref draws a labelled dashed reference line (e.g. typical usage); the axis
      stretches to keep it on the chart. Negative values hang below a zero
      baseline; mirror overlays the series in one slot per category (one up, one
@@ -1281,7 +1486,7 @@ function drawBarChart(body, o){
         const net=o.series.reduce((a,s)=>a+(s.values[i]||0),0);
         rows.push({color:'transparent', name:'net', val:(net>0?'+':net<0?'−':'')+fmtVal(Math.abs(net),o.dec)+(o.unit?' '+o.unit:'')});
       }
-      showTip(cx,cy, tipNode(c.label, rows));
+      showTip(cx,cy, tipNode(c.tip||c.label, rows));
     };
     const leave=()=>{ bars.forEach(cb=>cb.forEach(b=>{ if(b) b.removeAttribute('fill-opacity'); })); hideTip(); };
     hit.addEventListener('pointermove',e=>enter(e.clientX,e.clientY));
@@ -1409,6 +1614,7 @@ function tankProjReadoutRows(coll, proj){
         isFinite(days) ? fmtVal(Math.min(days,999),1) : '—',
         el('span',{class:'unit'}, isFinite(days) ? ' days' : ' steady — no net usage in this window')),
       isFinite(days) ? el('span',{class:'proj-date'}, fmtProjDate(proj.updatedAt + days*864e5)) : null),
+    ...rainReadoutRows(coll, proj),
     el('div',{class:'delta'}, `${hasDiameters?'volume':'combined level'} now: ${fmtVal(proj.current*scale,dec)} ${unit}`
       + (capTotal!=null ? ` of ${fmtVal(capTotal,0)} L · ${fmtVal(proj.current*1000/capTotal*100,0)}% full` : '')
       + ` (${tanksLbl})`),
@@ -1418,6 +1624,74 @@ function tankProjReadoutRows(coll, proj){
       `typical for ${people} ${people===1?'person':'people'}: ~${fmtVal(people*TYPICAL_L_PER_PERSON,0)} L/day `
       + `(SEQ average, ${TYPICAL_L_PER_PERSON} L per person)`) : null,
   ];
+}
+/* the forecast-rain lines under the days-till-empty number: extra days (middle
+   run), the likely range, and the rain and litres behind it */
+function rainReadoutRows(coll, proj){
+  const o = tankRainOutlook(coll, proj);
+  if (o.reason){
+    if (o.reason==='no-diameters' || o.reason==='off') return [];
+    if (o.reason==='loading') return [el('div',{class:'delta typical'},'🌧 loading the rain forecast…')];
+    if (o.reason==='no-location') return [el('div',{class:'delta typical'},'🌧 set your location in ',
+      el('a',{href:'#settings'},'Settings'),' to add forecast rain')];
+    return [el('div',{class:'delta typical'},'🌧 rain forecast unavailable: '+o.reason)];
+  }
+  const range = o.runs>1;
+  const n = o.horizon, mm = v => fmtVal(v, v<10 ? 1 : 0);
+  const rows = [];
+  if (o.extra){
+    const e = o.extra;
+    rows.push(el('div',{class:'proj-days proj-rain',style:`color:${cssVar('--s1')}`,
+        title: range ? `the middle of ${o.runs} forecast runs` : 'from the single best-guess forecast'},
+      el('span',{class:'proj-num'}, '+'+fmtVal(Math.min(e.mid,999),1),
+        el('span',{class:'unit'},' days with forecast rain')),
+      el('span',{class:'proj-date',title:'when the tanks would run dry with the forecast rain'},
+        '→ '+fmtProjDate(o.t0 + o.total.mid*864e5))));
+    rows.push(el('div',{class:'delta'},
+      range ? el('span',{title:`8 in 10 of the ${o.runs} forecast runs land in this range`},
+                `likely +${fmtVal(Math.max(0,e.lo),0)} to +${fmtVal(e.hi,0)} days · `) : null,
+      `${fmtVal(Math.min(o.total.mid,999),1)} days in all`));
+  }
+  rows.push(el('div',{class:'delta'},
+    `rain forecast, next ${n} days: ~${mm(o.rain.mid)} mm `,
+    el('span',{style:'white-space:nowrap'},
+      range ? `(likely ${mm(o.rain.lo)}–${mm(o.rain.hi)} mm)` : '(single forecast, no range)')));
+  rows.push(el('div',{class:'delta'},
+    `≈ ${fmtVal(o.collected.mid,0)} L off the roof, ~${fmtVal(o.kept.mid,0)} L kept`
+    + (o.fullBy!=null ? ` — full by about ${fmtProjDate(o.fullBy)}, the rest overflows` : '')));
+  return [el('div',{class:'rain-block'}, rows)];
+}
+/* stays open across the 5-minute re-render once opened */
+let rainFoldOpen = false;
+function rainFold(){
+  const tp = config.settings.tankProjection;
+  const { lpm, loss } = rainParams();
+  const lpmIn = el('input',{class:'winhrs',type:'number',min:0,max:100000,step:5,value:lpm});
+  lpmIn.addEventListener('change', ()=>{
+    tp.rainLPerMm = clamp(parseFloat(lpmIn.value)||0, 0, 1e5); saveConfig(); render(); });
+  const lossIn = el('input',{class:'winhrs',type:'number',min:0,max:100,step:0.5,value:loss});
+  lossIn.addEventListener('change', ()=>{
+    tp.rainLossMm = clamp(parseFloat(lossIn.value)||0, 0, 100); saveConfig(); render(); });
+  const reset = el('button',{class:'ghost',type:'button',onclick:()=>{
+    tp.rainLPerMm = RAIN_L_PER_MM; tp.rainLossMm = RAIN_LOSS_MM; saveConfig(); render(); }},
+    `reset to fitted (${RAIN_L_PER_MM} L, ${RAIN_LOSS_MM} mm)`);
+  const word = (w, m) => [el('dt',{},w), el('dd',{},m)];
+  const fold = el('details',{class:'fold'},
+    el('summary',{},'Forecast rain — how it’s worked out'),
+    el('div',{class:'proj-inputs'},
+      el('div',{}, el('label',{},'Litres per mm of rain'), lpmIn),
+      el('div',{}, el('label',{},'First mm lost each day'), lossIn),
+      el('div',{class:'fold-reset'}, reset)),
+    el('dl',{class:'words'},
+      word('Forecast rain', `Open-Meteo’s 15-day ECMWF forecast for the location in Settings. It is run ${state.rainFc.members.length>1 ? state.rainFc.members.length : 51} times from slightly different starting weather; the big number is the middle run.`),
+      word('Likely', '8 in 10 of those runs land inside this range. A wide range means the forecast isn’t sure.'),
+      word('Litres per mm', 'How much reaches the tanks for each mm of rain — roughly the roof area feeding them, in m². Fitted from these tanks: every rise in both tanks set against public rain for the house, July–November 2026.'),
+      word('First mm lost', 'Rain that only wets the roof and gutters each day before water starts running into the tanks.'),
+      word('Kept', 'The water that fits. The two tanks count as one pool; once it’s full the rest overflows and isn’t counted.'),
+      word('Days', 'Extra days = water kept ÷ usage per day (the usage line above). Rain only counts while there’s still water left, and none is assumed after the forecast ends.')));
+  fold.open = rainFoldOpen;
+  fold.addEventListener('toggle', ()=>{ rainFoldOpen = fold.open; });
+  return fold;
 }
 function tankProjectionCard(coll){
   const proj = tankUsageProjection(coll, state.tankProj.bySensor);
@@ -1444,7 +1718,8 @@ function tankProjectionCard(coll){
     el('div',{class:'proj-inputs'},
       el('div',{}, el('label',{},'Projection window (hours)'), hoursInput),
       el('div',{}, el('label',{},'People in household'), peopleInput)),
-    el('p',{class:'help'},'Usage over this window — rises (rain, refills) are ignored, only drawdown counts, smoothed so sensor jitter isn’t counted as water used.'));
+    el('p',{class:'help'},'Usage over this window — rises (rain, refills) are ignored, only drawdown counts, smoothed so sensor jitter isn’t counted as water used.'),
+    hasDiameters ? rainFold() : null);
   if (state.tankProj.error){
     body.append(el('div',{class:'empty'},'⚠ '+state.tankProj.error));
     return card;
@@ -1456,7 +1731,7 @@ function tankProjectionCard(coll){
   const rows = tankProjReadoutRows(coll, proj);
   if (!hasDiameters) rows.push(el('p',{class:'help'},
     'Assumes every tank in this collection shares one diameter. Set each tank’s real diameter in ',
-    el('a',{href:'#manage'},'Manage'),' (edit sensor) once known, for a volume-based estimate.'));
+    el('a',{href:'#manage'},'Manage'),' (edit sensor) once known, for a volume-based estimate and the forecast-rain days.'));
   body.append(...rows);
   return card;
 }
@@ -1491,6 +1766,66 @@ function tankFlowChartCard(coll){
     renderTable:()=>catsTable(cats,[series[0], {name:'Used', values:vout},
       {name:'Net', values:vin.map((v,i)=>+(v-vout[i]).toFixed(dec))}],unit,dec),
   });
+}
+
+/* tank water outlook — the tanks played forward over the forecast: the middle
+   forecast run solid, the likely spread shaded around it, no rain dashed for
+   comparison, and the full line the rain can't go past */
+function tankOutlookChartCard(coll, proj, o){
+  const c1=cssVar('--s1'), c8=cssVar('--s8');
+  const series=[
+    {name:'With forecast rain', color:c1, points:o.days.map(d=>[d.t, d.mid])},
+    {name:'No rain', color:c8, dash:true, points:o.days.map(d=>[d.t, d.noRain])}];
+  const band = o.runs>1 ? {name:'likely range', color:c1,
+    lo:o.days.map(d=>[d.t, d.lo]), hi:o.days.map(d=>[d.t, d.hi])} : null;
+  const ref = isFinite(o.cap) ? {v:o.cap, label:`full · ${fmtVal(o.cap,0)} L`} : null;
+  const rainAt = t => { const d=o.days.find(x=>Math.abs(x.t-t)<36e5); return d && d.rain!=null ? d.rain : null; };
+  const card = chartCard({
+    title:'Tank water outlook', sub:`L · next ${o.horizon} days`, series,
+    renderChart:b=>drawLineChart(b,{series,unit:'L',dec:0,band,ref,
+      tipExtra:t=>{ const r=rainAt(t); return r==null ? [] : [{name:'rain that day (middle run)', val:`${fmtVal(r,1)} mm`}]; }}),
+    renderTable:()=>el('div',{class:'tbl-wrap'}, el('table',{class:'data'},
+      el('thead',{}, el('tr',{}, ['Day','No rain (L)','With rain (L)','Likely low (L)','Likely high (L)','Rain (mm)']
+        .map(h=>el('th',{},h)))),
+      el('tbody',{}, o.days.map(d=>el('tr',{}, el('td',{}, fmtFull(d.t)),
+        [d.noRain, d.mid, d.lo, d.hi].map(v=>el('td',{}, fmtVal(v,0))),
+        el('td',{}, d.rain==null ? '–' : fmtVal(d.rain,1))))))),
+  });
+  card.append(el('p',{class:'help'}, o.runs>1
+    ? `Shaded: where 8 in 10 of the ${o.runs} forecast runs put the tanks. Each day takes out ${fmtVal(o.U,0)} L of use.`
+    : `From the single best-guess forecast (the 51-run forecast couldn’t be reached). Each day takes out ${fmtVal(o.U,0)} L of use.`));
+  return card;
+}
+/* rain check — what the tanks actually collected each day against what the
+   public rain for the house says they should have, at the card's litres per
+   mm. The two parting company for a run of days means the numbers want
+   re-fitting (or rain fell unevenly — summer storms often do). */
+function rainCheckChartCard(coll){
+  const now=Date.now(), t0=now-RANGES[state.range].days*864e5;
+  const { lpm, loss } = rainParams();
+  const fills=tankDailyFlow(coll, state.data.bySensor, t0, now, 'fills');
+  const rainByDay=new Map(bucketTotals(state.rainFc.past,'day',t0,now).map(c=>[c.t, c.value]));
+  const mm=fills.map(c=>rainByDay.has(c.t) ? rainByDay.get(c.t) : null);
+  const got=fills.map(c=>Math.round(c.value*1000));
+  const exp=mm.map(v=>v==null ? null : Math.round(lpm*Math.max(0, v-loss)));
+  const sum=a=>a.reduce((x,v)=>x+(v||0),0);
+  const series=[
+    {name:'Collected', key:`Collected · ${fmtVal(sum(got),0)} L`, color:cssVar('--s1'), values:got, bar:true},
+    {name:'Expected from rain', key:`Expected from rain · ${fmtVal(sum(exp),0)} L (${fmtVal(sum(mm),0)} mm)`,
+      color:cssVar('--s5'), values:exp, bar:true}];
+  const cats=fills.map((c,i)=>({ t:c.t, label:c.label, tip:`${c.label} · ${mm[i]==null?'–':fmtVal(mm[i],1)} mm rain` }));
+  const card=chartCard({
+    title:'Rain check', sub:`L/day · ${state.range}`, series,
+    renderChart:b=>drawBarChart(b,{cats,series,unit:'L',dec:0,todayIdx:cats.length-1,tightY:true}),
+    renderTable:()=>el('div',{class:'tbl-wrap'}, el('table',{class:'data'},
+      el('thead',{}, el('tr',{}, ['Day','Rain (mm)','Collected (L)','Expected (L)'].map(h=>el('th',{},h)))),
+      el('tbody',{}, cats.map((c,i)=>el('tr',{}, el('td',{}, c.label),
+        el('td',{}, fmtVal(mm[i],1)), el('td',{}, fmtVal(got[i],0)), el('td',{}, fmtVal(exp[i],0))))))),
+  });
+  card.append(el('p',{class:'help'},
+    `Expected = ${fmtVal(lpm,0)} L for each mm of public rain (Open-Meteo, for the location in Settings), after the first ${fmtVal(loss,1)} mm each day. `
+    + 'Collected is net of water used while it rained and stops once the tanks are full, so storm days read lower than expected.'));
+  return card;
 }
 
 /* one stat tile for a sensor — current value with min/max, day deltas and
@@ -1560,7 +1895,7 @@ function renderDashboard(){
     state.data.fetchedAt ? `updated ${fmtTime(state.data.fetchedAt)}` : 'loading…',
     state.data.source==='thingspeak' ? ' · ThingSpeak' : '');
   view.append(el('div',{class:'filters'}, seg,
-    el('button',{class:'btn',onclick:async()=>{ await refreshData(); await refreshTankProjection(); render(); }},'↻ Refresh'),
+    el('button',{class:'btn',onclick:async()=>{ await refreshData(); await refreshTankProjection(); await refreshRainOutlook(); render(); }},'↻ Refresh'),
     el('div',{class:'spacer'}), meta));
   if (state.data.error)
     view.append(el('div',{class:'card'}, el('p',{class:'note'},'⚠ ', state.data.error,
@@ -1584,9 +1919,16 @@ function renderDashboard(){
     const grid=el('div',{class:'grid'});
     /* camera stills first, when the collection has one */
     if (coll.camera && coll.camera.manifestUrl) grid.append(cameraCard(coll));
-    if (coll.sensors.some(s=>s.kind==='level')) grid.append(tankProjectionCard(coll));
-    if (coll.sensors.some(s=>s.kind==='level' && (state.data.bySensor.get(s.id)||[]).length))
-      grid.append(tankFlowChartCard(coll));
+    if (coll.sensors.some(s=>s.kind==='level')){
+      grid.append(tankProjectionCard(coll));
+      const proj=state.tankProj.error ? null : tankUsageProjection(coll, state.tankProj.bySensor);
+      const outlook=proj ? tankRainOutlook(coll, proj) : null;
+      if (outlook && !outlook.reason) grid.append(tankOutlookChartCard(coll, proj, outlook));
+    }
+    const hasTankData=coll.sensors.some(s=>s.kind==='level' && (state.data.bySensor.get(s.id)||[]).length);
+    if (hasTankData) grid.append(tankFlowChartCard(coll));
+    if (hasTankData && state.rainFc.past.length && coll.sensors.some(s=>s.kind==='level' && s.diameterM>0))
+      grid.append(rainCheckChartCard(coll));
     const rain=coll.sensors.filter(s=>s.kind==='rain');
     const rest=coll.sensors.filter(s=>s.kind!=='rain');
     const byGroup=new Map();
@@ -1951,7 +2293,7 @@ function renderSettings(){
         ts.channelId=chId.value.trim(); ts.readKey=chKey.value.trim();
         ts.uploadIntervalMin=Math.max(1,parseInt(chInt.value,10)||5);
         config.settings.forceDemo=chDemo.checked;
-        saveConfig(); await refreshData(); await refreshForecast(); await refreshTankProjection(); render();
+        saveConfig(); await refreshData(); await refreshForecast(); await refreshTankProjection(); await refreshRainOutlook(); render();
       }},'Save & reload data'))));
   /* location */
   const lat=el('input',{type:'number',step:'any',value:nz(loc.lat,''),placeholder:'-27.47'});
@@ -1959,7 +2301,7 @@ function renderSettings(){
   const lbl=el('input',{value:loc.label||'',placeholder:'Home'});
   grid.append(el('section',{class:'card'},
     el('h3',{},'Forecast location — Open-Meteo'),
-    el('p',{class:'help'},'Free, no API key. Used for the forecast-vs-actual charts.'),
+    el('p',{class:'help'},'Free, no API key. Used for the forecast-vs-actual charts and the tanks’ rain outlook. South of the equator is negative — Brisbane is about −27.47, 153.02.'),
     el('label',{},'Latitude'), lat, el('label',{},'Longitude'), lon,
     el('label',{},'Label'), lbl,
     el('div',{class:'actions',style:'margin-top:14px'},
@@ -1971,7 +2313,7 @@ function renderSettings(){
       el('button',{class:'btn primary',onclick:async()=>{
         const la=parseFloat(lat.value), lo=parseFloat(lon.value);
         loc.lat=isFinite(la)?la:null; loc.lon=isFinite(lo)?lo:null; loc.label=lbl.value.trim();
-        saveConfig(); await refreshForecast(); render();
+        saveConfig(); await refreshForecast(); await refreshRainOutlook(); render();
       }},'Save'))));
   /* config backup */
   const fileIn=el('input',{type:'file',accept:'application/json'});
@@ -1981,7 +2323,7 @@ function renderSettings(){
       try {
         const c=JSON.parse(txt);
         if (!c||!Array.isArray(c.collections)) throw new Error('not a dashboard config');
-        adoptConfig(c,'import'); refreshData().then(()=>{ refreshForecast().then(()=>refreshTankProjection().then(render)); });
+        adoptConfig(c,'import'); refreshData().then(()=>{ refreshForecast().then(()=>refreshTankProjection().then(()=>refreshRainOutlook().then(render))); });
         alert('Config imported.');
       } catch(e){ alert('Import failed: '+e.message); }
     });
@@ -2008,13 +2350,13 @@ function renderSettings(){
           const c=await res.json();
           if (!c||!Array.isArray(c.collections)) throw new Error('not a dashboard config');
           adoptConfig(c,'repo');
-          await refreshData(); await refreshForecast(); await refreshTankProjection(); render();
+          await refreshData(); await refreshForecast(); await refreshTankProjection(); await refreshRainOutlook(); render();
         } catch(e){ alert('Reload failed: '+(e.message||e)); }
       }},'↻ Reload repo config'),
       el('button',{class:'btn danger',onclick:()=>{
         if (confirm('Discard the config currently loaded in this browser and switch to the built-in demo data?')){
           adoptConfig(defaultConfig(),'demo');
-          refreshData().then(()=>{ refreshForecast().then(()=>refreshTankProjection().then(render)); });
+          refreshData().then(()=>{ refreshForecast().then(()=>refreshTankProjection().then(()=>refreshRainOutlook().then(render))); });
         }}},'Revert to demo data')),
     el('label',{},'Import a different config'), fileIn));
   view.append(grid);
@@ -2425,7 +2767,8 @@ addEventListener('hashchange',render);
       config.settings.kiosk||{});
     /* backfill the tank "days till empty" window for configs saved before it existed */
     config.settings.tankProjection = Object.assign(
-      { windowHours:72, people:5 }, config.settings.tankProjection||{});
+      { windowHours:72, people:5, rainLPerMm:RAIN_L_PER_MM, rainLossMm:RAIN_LOSS_MM },
+      config.settings.tankProjection||{});
     /* backfill per-sensor chart axis limits for configs saved before they existed:
        tanks default to a fixed 0–2.1 m axis, everything else auto-fits (null) */
     for (const s of allSensors()){
@@ -2439,6 +2782,15 @@ addEventListener('hashchange',render);
     /* tank charts top out at 2.1 m now (the tallest tank is 2.0 m) */
     migrate('tank-axis-2.1', ()=>{
       for (const s of allSensors()) if (s.kind==='level' && s.plotMax===2.4) s.plotMax = 2.1;
+    });
+    /* the committed config had the house's latitude without its minus sign —
+       north of the equator, which put the forecast point in the open Pacific.
+       Only south-east Queensland without its minus sign is flipped (nothing but
+       ocean there); any other location is left as entered. */
+    migrate('location-south-sign', ()=>{
+      const loc = config.settings.location || {};
+      if (loc.lat>26 && loc.lat<29 && loc.lon>151 && loc.lon<154)
+        loc.lat = -loc.lat;
     });
     /* configs saved before tank heights existed: give the stock tanks their
        measured size and swapped trace colours (tank 1 green, tank 2 blue).
@@ -2460,10 +2812,12 @@ addEventListener('hashchange',render);
     await refreshData();
     await refreshForecast();
     await refreshTankProjection();
+    await refreshRainOutlook();
     render();
     if (config.settings.kiosk.autostart || location.hash==='#kiosk-play') openKiosk();
     setInterval(async()=>{ await refreshData(); await refreshTankProjection(); if (currentTab()==='dashboard') render(); }, 5*60000);
-    setInterval(async()=>{ await refreshForecast(); if (currentTab()==='forecast') render(); }, 30*60000);
+    setInterval(async()=>{ await refreshForecast(); await refreshRainOutlook();
+      if (currentTab()==='forecast' || currentTab()==='dashboard') render(); }, 30*60000);
   } catch(err){
     view.textContent = '';
     view.append(el('div',{class:'card'},

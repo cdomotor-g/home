@@ -194,7 +194,8 @@ NAS, S3 bucket or any CORS-enabled host can serve the images instead.
    every 5 minutes with `HTTPPost`. Rain is accumulated between posts so daily
    totals reconstruct exactly.
 3. **Open the [dashboard](https://cdomotor-g.github.io/home/) → Settings** and
-   enter the Channel ID + Read key, plus your latitude/longitude for forecasts.
+   enter the Channel ID + Read key, plus your latitude/longitude for forecasts
+   (south of the equator is negative — Brisbane is about −27.47, 153.02).
 4. Done — the demo badge disappears and you're looking at your own data.
 
 **Adding another LPU** later is the same loop: create a channel for it, point
@@ -235,6 +236,38 @@ channel override.
   with no diameter set borrows the average of the known ones; with none known
   at all, every tank is assumed to share one diameter (it cancels out of the
   day count) and usage reads in metres of level instead of litres.
+- **Forecast rain on the days-till-empty card** — under the no-rain number, a
+  second one: **+N days with forecast rain**, the date that moves the tanks
+  to, and a *likely* range. Rain comes from Open-Meteo's 15-day ECMWF
+  ensemble forecast — the same forecast run 51 times from slightly different
+  starting weather, so its spread shows how sure it is (the headline is the
+  middle run; *likely* is where 8 in 10 runs land). Each run is played
+  forward a day at a time: the day's usage comes out, and
+  **165 L per mm of rain, after the first 1 mm each day**, goes in, until the
+  tanks (one pool, summed full heights) overflow. Rain only counts while
+  there's water left, and none is assumed after the forecast ends, so extra
+  days = water the tanks keep ÷ usage per day. If the ensemble can't be
+  reached, the single best-guess forecast stands in, without a range.
+  - **Where 165 L/mm comes from**: the tipping-bucket gauge isn't reliable,
+    so every rise in both tanks from July–November 2026 was set against
+    Open-Meteo's rain for the house (its forecast archive, the same source as
+    the forecast), leaving out water deliveries, pumping between tanks and
+    days a tank was full. That's ~165 m² of roof feeding the tanks; replaying
+    September–November day by day with it tracks the measured volume to
+    ~1,300 L on average. The biggest miss is a summer storm (1 Nov) that the
+    public data put at 17 mm but the tanks saw ~2 mm of. Both numbers are
+    editable in the card's *Forecast rain — how it's worked out* fold (with a
+    *what the words mean* list); re-fit them as wet-season data builds up
+    with [`tools/rain_calibration.py`](tools/rain_calibration.py).
+  - **Tank water outlook** chart: the tanks over the next 14 days — the
+    middle forecast run solid, the likely spread shaded, no rain dashed, and
+    the full line.
+  - **Rain check** chart: per day over the selected range, what the tanks
+    collected against what the public rain says they should have (at the
+    card's litres per mm). The two drifting apart for a while means it's time
+    to re-fit. Collected is net of water used while it rained and stops once
+    the tanks are full, so storm days read lower.
+  - The carousel's days-till-empty card shows the forecast-rain number too.
 - **Charts** — time-series per collection (sensors sharing a unit share an
   axis; nothing ever gets a second y-axis), rain as hourly/daily/weekly total
   bars, with crosshair tooltips, a table view on every chart, and
@@ -301,6 +334,7 @@ you edit the numbers.
 | [`logger/CR310_ThingSpeak.CR300`](logger/CR310_ThingSpeak.CR300) | LPU 1 firmware — CRBasic template: measurements + rain accumulation + `HTTPPost` to ThingSpeak |
 | [`logger/rpi_rtl433_thingspeak.py`](logger/rpi_rtl433_thingspeak.py) | Weather-station LPU — RPi script: rtl_433 JSON → aggregate → ThingSpeak (stdlib only) |
 | [`logger/rpi_camera_publish.py`](logger/rpi_camera_publish.py) | Camera LPU — RPi script: capture a still, update `manifest.json`, prune, git push |
+| [`tools/rain_calibration.py`](tools/rain_calibration.py) | Re-fits the tanks' litres per mm of rain from ThingSpeak history + Open-Meteo past rain (stdlib only): `python3 tools/rain_calibration.py` |
 
 Firmware for each future LPU (ESP32 sketch, Arduino sketch, Pi script…) lands
 in [`logger/`](logger) alongside these — one file per LPU.
